@@ -203,6 +203,13 @@ def score_venue(v, cats, tags, rayons, areas, sort_mode):
     elif sort_mode == "best":
         score += pl * 4
         if v.get("confident"): score += 20
+    # Always give bonus for high ratings (real social proof)
+    r = v.get("rating") or v.get("rating_2gis") or 0
+    rv = v.get("reviews") or v.get("reviews_2gis") or 0
+    if r >= 4.5: score += 5
+    if r >= 4.8: score += 3
+    if rv >= 50: score += 3
+    if rv >= 200: score += 3
     return score
 
 
@@ -235,9 +242,10 @@ def retrieve_venues(text, seen_ids=None, k=TOP_K):
 
 
 def slim_venue(v):
-    return {k: v[k] for k in ("name","category","cuisine","rayon","areas","addr_street",
+    return {k: v[k] for k in ("name","category","cuisine","cuisines","rayon","areas","addr_street",
                                 "mood_tags","vibe","best_for","price_level","opening_hours",
-                                "website","instagram","phone","stars","brand") if v.get(k)}
+                                "website","instagram","phone","stars","brand",
+                                "rating","reviews","rating_2gis","reviews_2gis") if v.get(k)}
 
 
 WELCOME = {
