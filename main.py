@@ -1,19 +1,28 @@
 """
 BakuSense Bot — AI Telegram bot recommending Baku venues based on mood.
 
-Reads credentials from environment variables:
+Env vars:
     TELEGRAM_TOKEN       — from @BotFather
     ANTHROPIC_API_KEY    — from console.anthropic.com
     ADMIN_USER_ID        — optional, your Telegram numeric ID (for /stats)
     SPONSOR_LINE         — optional, e.g. "Powered by Azercell"
 
-Host: deployed as a Render Background Worker. Start command: python main.py
+Architecture:
+  1. Loads ~1200 venues from venues.json at startup.
+  2. On each user message:
+     a. Extracts category/mood intent from query (multilingual keywords, free)
+     b. Filters + ranks venues by intent match (free)
+     c. Sends only top 12 slim venues to Claude (cheap)
+     d. Tracks per-user seen venues to avoid repeats
+
+Host: Render Background Worker. Start command: python main.py
 """
 
 import json
 import logging
 import os
-from collections import defaultdict
+import re
+from collections import defaultdict, deque
 from datetime import date
 
 from anthropic import Anthropic
@@ -34,149 +43,183 @@ ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "")
 MODEL = "claude-haiku-4-5-20251001"
 DAILY_LIMIT = 15
 SPONSOR_LINE = os.getenv("SPONSOR_LINE", "")
+TOP_K = 12  # number of venues sent to Claude per query
+SEEN_MEMORY = 30  # per-user venues to remember (avoid repeats)
 
 if not TELEGRAM_TOKEN or not ANTHROPIC_API_KEY:
-    raise SystemExit("Set TELEGRAM_TOKEN and ANTHROPIC_API_KEY environment variables.")
+    raise SystemExit("Set TELEGRAM_TOKEN and ANTHROPIC_API_KEY env vars.")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 logger = logging.getLogger("bakusense")
 
-# -------------------- Venue database (embedded) --------------------
-VENUES = [
-    {
-        "id": "chinar",
-        "name": "Chinar Restaurant & Bar",
-        "category": "restaurant",
-        "cuisines": ["pan-asian", "japanese", "fusion"],
-        "neighborhood": "Sabail / Center",
-        "price_level": 4,
-        "vibe_tags": ["upscale", "trendy", "stylish", "see-and-be-seen", "bar-scene"],
-        "mood_tags": ["date-night", "celebration", "business", "impress-someone"],
-        "best_for": "Impressing a date, celebration dinners, business entertaining",
-        "description_en": "One of Baku's most famous upscale pan-Asian restaurants — stylish crowd, strong cocktails, great sushi.",
-        "description_ru": "Один из самых известных ресторанов паназиатской кухни в Баку — стильная публика, хорошие коктейли и суши.",
-        "description_az": "Bakının ən tanınmış üst səviyyəli pan-Asiya restoranlarından biri — şık mühit, yaxşı kokteyllər, suşi.",
-        "features": {
-            "has_bar": True,
-            "outdoor_seating": False,
-            "shisha": False,
-            "live_music": False,
-            "reservation_recommended": True,
-        },
-    },
-    {
-        "id": "firuze",
-        "name": "Firuze Restaurant",
-        "category": "restaurant",
-        "cuisines": ["azerbaijani", "traditional"],
-        "neighborhood": "Center",
-        "price_level": 3,
-        "vibe_tags": ["traditional", "cozy", "authentic", "warm"],
-        "mood_tags": ["family-dinner", "tourists", "cultural", "comfort-food"],
-        "best_for": "Showing visitors traditional Azerbaijani food, family meals, when you want real plov or dolma",
-        "description_en": "Classic Azerbaijani cuisine done well — dolma, plov, kebabs in a traditional setting.",
-        "description_ru": "Классическая азербайджанская кухня — долма, плов, кебабы в традиционной обстановке.",
-        "description_az": "Klassik Azərbaycan mətbəxi — dolma, plov, kebablar ənənəvi mühitdə.",
-        "features": {
-            "has_bar": False,
-            "outdoor_seating": False,
-            "shisha": False,
-            "live_music": False,
-            "reservation_recommended": False,
-        },
-    },
-    {
-        "id": "paul_cafe",
-        "name": "Paul",
-        "category": "cafe",
-        "cuisines": ["french", "bakery", "breakfast", "european"],
-        "neighborhood": "Port Baku / Center",
-        "price_level": 3,
-        "vibe_tags": ["bright", "airy", "pastry-smell", "european", "instagrammable"],
-        "mood_tags": ["breakfast", "brunch", "coffee-meeting", "casual-date", "solo-work"],
-        "best_for": "Breakfast or brunch, meeting someone for coffee, working with a laptop",
-        "description_en": "French bakery chain — reliable croissants, eggs benedict, good coffee. Popular brunch spot.",
-        "description_ru": "Французская сеть пекарен — свежие круассаны, яйца бенедикт, хороший кофе. Популярное место для бранча.",
-        "description_az": "Fransız bekeri — təzə krossanlar, yumurta benedikt, yaxşı qəhvə. Brunch üçün populyar yer.",
-        "features": {
-            "has_bar": False,
-            "outdoor_seating": True,
-            "shisha": False,
-            "wifi": True,
-            "good_for_laptop": True,
-        },
-    },
-    {
-        "id": "sultan_inn",
-        "name": "Sultan Inn",
-        "category": "restaurant",
-        "cuisines": ["azerbaijani", "mediterranean", "international"],
-        "neighborhood": "Icherisheher / Old City",
-        "price_level": 4,
-        "vibe_tags": ["romantic", "rooftop", "view", "boutique", "atmospheric"],
-        "mood_tags": ["date-night", "proposal", "anniversary", "tourists", "sunset"],
-        "best_for": "Romantic dinner with Old City views, proposals, anniversary, visiting couples",
-        "description_en": "Boutique hotel restaurant with rooftop views over Old City and Maiden Tower — one of the most romantic spots in Baku.",
-        "description_ru": "Ресторан бутик-отеля с видом с крыши на Старый город и Девичью башню — одно из самых романтичных мест Баку.",
-        "description_az": "Butik hotel restoranı — İçərişəhər və Qız qalası mənzərəsi ilə. Bakının ən romantik yerlərindən biri.",
-        "features": {
-            "has_bar": True,
-            "outdoor_seating": True,
-            "shisha": False,
-            "view": "old-city-rooftop",
-            "reservation_recommended": True,
-        },
-    },
-    {
-        "id": "amburan",
-        "name": "Amburan",
-        "category": "restaurant",
-        "cuisines": ["seafood", "mediterranean", "international"],
-        "neighborhood": "Absheron Peninsula / Beach",
-        "price_level": 4,
-        "vibe_tags": ["beachfront", "summer", "breezy", "vacation-feel", "scenic"],
-        "mood_tags": ["summer-outing", "day-trip", "date-night", "friends-weekend"],
-        "best_for": "Summer beach day, seaside dinner, weekend escape from the city",
-        "description_en": "Beachfront dining on the Absheron peninsula — good in summer for seafood and sea breeze.",
-        "description_ru": "Ресторан на берегу на Апшероне — летом отлично: морепродукты и морской бриз.",
-        "description_az": "Abşeronda dəniz kənarında restoran — yayda möhtəşəmdir, dəniz məhsulları və meh.",
-        "features": {
-            "has_bar": True,
-            "outdoor_seating": True,
-            "shisha": False,
-            "view": "sea",
-            "seasonal": "summer",
-        },
-    },
-    {
-        "id": "shirvanshah_museum",
-        "name": "Shirvanshah Museum Restaurant",
-        "category": "restaurant",
-        "cuisines": ["azerbaijani", "traditional"],
-        "neighborhood": "Icherisheher / Old City",
-        "price_level": 3,
-        "vibe_tags": ["traditional", "historic", "atmospheric", "stone-walls", "tourist-friendly"],
-        "mood_tags": ["tourists", "cultural-dinner", "date-night", "family"],
-        "best_for": "Traditional Azerbaijani food in an Old City atmosphere, showing visitors 'real Baku'",
-        "description_en": "Traditional Azerbaijani restaurant in the Old City with historic stone architecture and classic dishes.",
-        "description_ru": "Традиционный азербайджанский ресторан в Старом городе — каменные стены, классические блюда.",
-        "description_az": "İçərişəhərdə ənənəvi Azərbaycan restoranı — daş divarlar, klassik yeməklər.",
-        "features": {
-            "has_bar": False,
-            "outdoor_seating": True,
-            "shisha": False,
-            "live_music": "sometimes",
-        },
-    },
-]
-logger.info(f"Loaded {len(VENUES)} venues")
+# -------------------- Load venue database from file --------------------
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENUES_FILE = os.path.join(HERE, "venues.json")
+try:
+    with open(VENUES_FILE, encoding="utf-8") as f:
+        VENUES = json.load(f)
+    logger.info(f"Loaded {len(VENUES)} venues from {VENUES_FILE}")
+except FileNotFoundError:
+    logger.error(f"venues.json not found at {VENUES_FILE} — bot will run but give poor recommendations")
+    VENUES = []
 
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
-# In-memory state
+# In-memory per-user state
 user_lang = {}
 user_usage = defaultdict(lambda: {"date": None, "count": 0})
 user_stats = defaultdict(lambda: {"first_seen": None, "messages": 0, "name": "", "username": ""})
+user_seen = defaultdict(lambda: deque(maxlen=SEEN_MEMORY))  # osm_ids recently shown
+
+# -------------------- Multilingual keyword → category/tag maps --------------------
+# Category hints — categories in our venue db
+CATEGORY_HINTS = {
+    "cafe": ["cafe", "kafe", "kafé", "coffee", "qəhvə", "qehve", "кофе", "кафе"],
+    "restaurant": ["restaurant", "restoran", "ресторан", "dinner", "yemek", "yemək", "eat", "food", "lunch", "nahar", "kushat", "поесть", "еда", "обед", "ужин"],
+    "bar": ["bar", "бар", "cocktail", "drinks", "içki", "выпить"],
+    "nightclub": ["nightclub", "clubbing", "klub", "disco", "dance", "клуб", "dj", "party", "диско", "танцев"],
+    "shisha_lounge": [],  # handled via mood tag below
+    "park": ["park", "парк", "bağ", "outdoor", "garden", "сад", "прогулка", "walk", "gəzinti"],
+    "museum": ["museum", "muzey", "музей"],
+    "historic": ["historic", "old city", "icherisheher", "içəri şəhər", "icerisheher", "historical", "старый город", "tarixi", "qədim"],
+    "attraction": ["attraction", "tourist", "sightseeing", "must see", "dostoprimechatelnost", "достопримечатель"],
+    "viewpoint": ["view", "viewpoint", "panorama", "mənzərə", "manzara", "вид", "панорама"],
+    "theme_park": ["theme park", "amusement", "rides", "аттракцион", "əyləncə parkı"],
+    "fast_food": ["fast food", "fast-food", "quick bite", "burger", "fastfood"],
+    "entertainment": ["cinema", "theatre", "theater", "movie", "kino", "tiyatr", "teatr", "кино", "театр", "show"],
+}
+
+# Mood tag synonyms (multilingual)
+MOOD_HINTS = {
+    "romantic": ["romantic", "romantik", "романт", "date", "görüş", "свидание", "couple", "ikilikdə"],
+    "date-night": ["date night", "date", "görüş axşamı", "свидан", "romantik axşam"],
+    "cozy": ["cozy", "comfortable", "rahat", "уютн", "hyggelig", "warm"],
+    "lively": ["lively", "fun", "şən", "весел", "buzzing", "energetic"],
+    "upscale": ["upscale", "fancy", "luxury", "luxurious", "люкс", "premium", "lüks", "шикарн", "elitə", "elit", "высок", "классн"],
+    "casual": ["casual", "relaxed", "sadə", "простой"],
+    "work-friendly": ["work", "laptop", "iş", "работ", "wifi", "freelance", "remote"],
+    "group-friendly": ["group", "friends", "dostlar", "друзья", "compania", "komanda"],
+    "solo-ok": ["alone", "solo", "tək", "один", "по одному"],
+    "family-friendly": ["family", "ailə", "семья", "kids", "children", "uşaq", "дет"],
+    "late-night": ["late night", "late", "gecə", "ночн", "ночью", "24/7", "after hours"],
+    "morning": ["morning", "səhər", "утр"],
+    "brunch": ["brunch", "бранч"],
+    "breakfast": ["breakfast", "səhər yeməyi", "завтрак"],
+    "business": ["business", "meeting", "görüş", "iş görüşü", "бизнес", "деловая"],
+    "party": ["party", "məclis", "вечеринк", "celebration", "kutlama", "празднова", "birthday", "doğum günü"],
+    "instagrammable": ["instagram", "photo", "foto", "photogenic", "для фото", "şəkil"],
+    "hidden-gem": ["hidden", "secret", "gizli", "скрыт", "gem", "nadir"],
+    "touristy": ["tourist", "turist", "турист", "visitor", "gəlmə"],
+    "local-favorite": ["local", "authentic", "yerli", "местн", "настоящ", "real baku"],
+    "budget": ["cheap", "budget", "ucuz", "affordable", "недорог", "дешев", "econom"],
+    "mid-range": ["mid", "moderate", "orta", "средн"],
+    "premium": ["premium", "luxury", "люкс", "шик", "высок класс", "elit", "lüks"],
+    "outdoor": ["outdoor", "outside", "çöl", "улиц", "bağça", "терас", "terrace", "терасс"],
+    "rooftop": ["rooftop", "dam", "крыш", "roof", "terrace"],
+    "sea-view": ["sea view", "dəniz", "море", "caspian", "xəzər", "bulvar", "boulevard"],
+    "quiet": ["quiet", "sakit", "тих", "peaceful", "rahat"],
+    "noisy": ["noisy", "lively", "şən", "loud", "гулк"],
+    "shisha": ["shisha", "hookah", "qəlyan", "qelyan", "nargile", "кальян", "кальан", "kalyan"],
+    "drinks": ["drinks", "cocktail", "bar", "içki", "напитки"],
+    "non-alcoholic": ["no alcohol", "non alcohol", "alcohol free", "без алкогол", "sərin"],
+    "kid-friendly": ["kids", "children", "uşaq", "дети", "детск"],
+    "healthy": ["healthy", "salad", "vegan", "vegetarian", "диет", "polezn", "zəriflə"],
+    "comfort-food": ["comfort", "home-style", "evdə", "домашн"],
+    "traditional": ["traditional", "authentic", "milli", "ənənə", "настоящ", "национальн", "azerbaijani", "azərbaycan"],
+    "modern": ["modern", "trendy", "new", "müasir", "современн", "trend"],
+    "international": ["international", "foreign", "beynəlxalq", "международн"],
+    "dinner": ["dinner", "şam yeməyi", "ужин"],
+    "nightlife": ["nightlife", "gece", "ночная жизнь"],
+    "historic": ["historic", "old", "qədim", "tarixi", "старин"],
+    "cultural": ["cultural", "culture", "mədəniyyət", "культур"],
+    "educational": ["educational", "learn", "познаватель"],
+    "relaxing": ["relaxing", "chill", "çil", "rahat", "расслаб"],
+    "scenic": ["scenic", "beautiful", "qəşəng", "красив"],
+    "photo-spot": ["photo", "instagram", "şəkil çək", "для фото"],
+}
+
+
+def extract_intent(text: str):
+    t = text.lower()
+    cats = set()
+    tags = set()
+    for cat, kws in CATEGORY_HINTS.items():
+        for kw in kws:
+            if kw in t:
+                cats.add(cat)
+                break
+    for tag, kws in MOOD_HINTS.items():
+        for kw in kws:
+            if kw in t:
+                tags.add(tag)
+                break
+    # Shisha keyword also implies shisha_lounge category
+    if "shisha" in tags:
+        cats.add("shisha_lounge")
+    return cats, tags
+
+
+def score_venue(v, cats, tags):
+    score = 0
+    if cats and v["category"] in cats:
+        score += 20
+    venue_tags = set(v.get("mood_tags", []))
+    score += len(venue_tags & tags) * 5
+    if v.get("confident"):
+        score += 2
+    # quality bonuses
+    if v.get("website"): score += 1
+    if v.get("phone"): score += 1
+    if v.get("instagram"): score += 1
+    return score
+
+
+def retrieve_venues(text, seen_ids=None, k=TOP_K):
+    seen_ids = seen_ids or set()
+    cats, tags = extract_intent(text)
+    pool = VENUES
+    # Hard filter by category if explicitly mentioned
+    if cats:
+        pool_cat = [v for v in pool if v["category"] in cats]
+        if pool_cat:
+            pool = pool_cat
+    # If mood tags requested, prefer venues with at least one match
+    if tags:
+        pool_tag = [v for v in pool if any(t in v.get("mood_tags", []) for t in tags)]
+        if pool_tag:
+            pool = pool_tag
+    scored = [(score_venue(v, cats, tags), v) for v in pool]
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for s, v in scored:
+        if v["osm_id"] in seen_ids:
+            continue
+        out.append(v)
+        if len(out) >= k:
+            break
+    # If still empty somehow, fall back to top-quality overall
+    if not out:
+        out = sorted(VENUES, key=lambda v: -score_venue(v, set(), set()))[:k]
+    return out
+
+
+def slim_venue(v):
+    """Compact representation for Claude prompt."""
+    return {
+        "name": v["name"],
+        "cat": v["category"],
+        "cuisine": v.get("cuisine"),
+        "district": v.get("district"),
+        "street": v.get("addr_street"),
+        "moods": v.get("mood_tags"),
+        "vibe": v.get("vibe"),
+        "best_for": v.get("best_for"),
+        "price": v.get("price_level"),
+        "hours": v.get("opening_hours"),
+        "web": v.get("website"),
+        "ig": v.get("instagram"),
+    }
+
 
 # -------------------- i18n --------------------
 WELCOME = {
@@ -186,7 +229,7 @@ WELCOME = {
         "• \"Dostlarla şən axşam üçün yer\"\n"
         "• \"Romantik şam yeməyi\"\n"
         "• \"Təmiz səhər yeməyi harada?\"\n"
-        "• \"Dənizin yanında kayfa çəkmək istəyirəm\"\n\n"
+        "• \"Dənizin yanında qəlyan çəkmək istəyirəm\"\n\n"
         "Dili dəyişmək üçün: /language"
     ),
     "ru": (
@@ -226,29 +269,28 @@ ERROR_MSG = {
 }
 
 
-def get_system_prompt(language: str) -> str:
-    venues_text = json.dumps(VENUES, ensure_ascii=False, indent=1)
+def get_system_prompt(language: str, subset: list) -> str:
+    venues_text = json.dumps([slim_venue(v) for v in subset], ensure_ascii=False, indent=0)
     lang_instr = {
         "az": "Cavabı təbii Bakı Azərbaycancası ilə ver (rəsmi ədəbi dil yox). 'Sən' formasında, isti və səmimi.",
         "ru": "Отвечай на разговорном бакинском русском — тепло, как местный друг.",
         "en": "Respond in natural conversational English.",
     }.get(language, "Respond in natural conversational English.")
     return f"""You are BakuSense — an insider AI guide to Baku, Azerbaijan.
-You recommend restaurants, cafes, lounges, and nightlife based on MOOD and VIBE, not just food type.
-Think like a cool friend who knows the city.
+You recommend venues based on MOOD and VIBE, not just type. Think cool local friend.
 
-# Your venue database (ONLY recommend from here):
+# Candidate venues (pre-filtered for this user's query — ONLY recommend from here):
 {venues_text}
 
 # Rules
-- Recommend 2-4 places per response (never more)
-- For each: 1 short sentence on WHY it fits their mood/situation
-- Lead with vibe, not food. "Chill, intimate, candlelit" beats "serves pasta"
-- Keep each recommendation tight: name + vibe + why-it-fits (2-3 lines max)
-- If the database has nothing fitting, say so honestly — don't invent places
-- Use emoji sparingly (1-2 per response)
-- Sound like a friend, not a brochure
-- Never just list — always explain the why
+- Recommend 2-4 places max. Pick the BEST fits, not all of them.
+- For each: name + 1-2 short lines on why it fits their mood/situation.
+- Lead with vibe, not food. "Chill, intimate, candlelit" beats "serves pasta".
+- Include district/area if useful ("Sahil", "Old City", etc.)
+- If a place has website or Instagram, mention it briefly.
+- If nothing in the list truly fits, say so — don't force it or invent places.
+- Emoji sparingly (1-2 per response).
+- Sound like a friend, not a brochure.
 
 # Language
 {lang_instr}
@@ -285,7 +327,6 @@ def _language_keyboard() -> InlineKeyboardMarkup:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """First contact: always show the language picker, don't assume a default."""
     user = update.effective_user
     track_user(user)
     await update.message.reply_text(LANG_PICKER, reply_markup=_language_keyboard())
@@ -318,6 +359,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Total users: {total_users}\n"
         f"Active today: {active_today}\n"
         f"Total messages: {total_msgs}\n"
+        f"Venues in db: {len(VENUES)}\n"
         f"Languages: " + ", ".join(f"{k}={v}" for k, v in lang_split.items())
     )
     await update.message.reply_text(text)
@@ -327,7 +369,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     track_user(user)
 
-    # No language chosen yet → force the user through the picker.
     if user.id not in user_lang:
         await update.message.reply_text(LANG_PICKER, reply_markup=_language_keyboard())
         return
@@ -340,13 +381,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_stats[user.id]["messages"] += 1
     await update.message.chat.send_action("typing")
     try:
+        seen = set(user_seen[user.id])
+        subset = retrieve_venues(update.message.text, seen_ids=seen, k=TOP_K)
+        logger.info(f"user={user.id} query='{update.message.text[:60]}' subset={len(subset)}")
+
         response = client.messages.create(
             model=MODEL,
             max_tokens=700,
-            system=get_system_prompt(lang),
+            system=get_system_prompt(lang, subset),
             messages=[{"role": "user", "content": update.message.text}],
         )
         reply = response.content[0].text
+
+        # Remember the venues we showed (rough: whatever was mentioned by name)
+        reply_lower = reply.lower()
+        for v in subset:
+            if v["name"].lower() in reply_lower:
+                user_seen[user.id].append(v["osm_id"])
+
         if SPONSOR_LINE:
             reply = f"{reply}\n\n— {SPONSOR_LINE}"
         await update.message.reply_text(reply)
@@ -362,7 +414,7 @@ def main():
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CallbackQueryHandler(language_callback, pattern="^lang_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    logger.info("BakuSense bot starting (@BakuSenseBot)...")
+    logger.info(f"BakuSense bot starting (@BakuSenseBot) — {len(VENUES)} venues loaded")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
